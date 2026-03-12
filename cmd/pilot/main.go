@@ -72,7 +72,7 @@ func main() {
 	mapSender := flysend.New(wsClient, flyMap, nav)
 	app.RegisterRunner(mapSender)
 
-	cmdHandler := controller.New(wsClient, d, flyMap)
+	cmdHandler := controller.New(wsClient, d, flyMap, nav)
 	app.RegisterRunner(cmdHandler)
 
 	app.Run()

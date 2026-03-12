@@ -24,6 +24,7 @@ const (
 	MTPos       = "pos"
 	MTLog       = "log"
 	MTCmd       = "cmd"
+	MTGoto      = "goto"
 )
 
 type Message struct {

@@ -3,31 +3,41 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+
 	"github.com/SMerrony/tello"
+	"github.com/sirupsen/logrus"
+
 	"github.com/einherij/pilot/pkg/flymap"
+	"github.com/einherij/pilot/pkg/navigator"
 	"github.com/einherij/pilot/pkg/vector"
 	"github.com/einherij/pilot/pkg/wsclient"
-	"github.com/sirupsen/logrus"
 )
 
 type Controller struct {
 	wsClient *wsclient.Client
 	drone    *tello.Tello
 	flyMap   *flymap.FlyMap
+	nav      *navigator.Navigator
+
+	mu      sync.Mutex
+	home    vector.V3D
+	homeYaw int16
 }
 
-func New(wsClient *wsclient.Client, drone *tello.Tello, flyMap *flymap.FlyMap) *Controller {
+func New(wsClient *wsclient.Client, drone *tello.Tello, flyMap *flymap.FlyMap, nav *navigator.Navigator) *Controller {
 	return &Controller{
 		wsClient: wsClient,
 		drone:    drone,
 		flyMap:   flyMap,
+		nav:      nav,
 	}
 }
 
 func (h *Controller) Run(ctx context.Context) {
 	logrus.Warnf("started drone controller")
-	var home vector.V3D
-	var homeYaw int16
 	var lastCheckpoint int
 	for {
 		select {
@@ -36,9 +46,16 @@ func (h *Controller) Run(ctx context.Context) {
 			return
 		default:
 			msg := h.wsClient.ReceiveMessage(ctx)
-			if msg.Type != wsclient.MTCmd {
+			switch msg.Type {
+			case wsclient.MTGoto:
+				h.handleGoto(msg.Content)
+				continue
+			case wsclient.MTCmd:
+				// handled below
+			default:
 				continue
 			}
+
 			fd := h.drone.GetFlightData()
 			var info string
 			switch string(msg.Content) {
@@ -101,13 +118,18 @@ func (h *Controller) Run(ctx context.Context) {
 				if err := h.drone.SetHome(); err != nil {
 					logrus.Error(err)
 				}
-				home = vector.V3D{
+				h.mu.Lock()
+				h.home = vector.V3D{
 					float64(fd.MVO.PositionX),
 					float64(fd.MVO.PositionY),
 					float64(fd.MVO.PositionZ),
 				}
-				homeYaw = fd.IMU.Yaw
+				h.homeYaw = fd.IMU.Yaw
+				h.mu.Unlock()
 			case "U0":
+				h.mu.Lock()
+				home, homeYaw := h.home, h.homeYaw
+				h.mu.Unlock()
 				h.autoFlyTo(home, home, homeYaw)
 			case "Un":
 				fd := h.drone.GetFlightData()
@@ -121,23 +143,23 @@ func (h *Controller) Run(ctx context.Context) {
 				}
 				lastCheckpoint = id
 			case "U1":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(1), home, homeYaw)
+				h.flyToCheckpoint(1)
 			case "U2":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(2), home, homeYaw)
+				h.flyToCheckpoint(2)
 			case "U3":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(3), home, homeYaw)
+				h.flyToCheckpoint(3)
 			case "U4":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(4), home, homeYaw)
+				h.flyToCheckpoint(4)
 			case "U5":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(5), home, homeYaw)
+				h.flyToCheckpoint(5)
 			case "U6":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(6), home, homeYaw)
+				h.flyToCheckpoint(6)
 			case "U7":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(7), home, homeYaw)
+				h.flyToCheckpoint(7)
 			case "U8":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(8), home, homeYaw)
+				h.flyToCheckpoint(8)
 			case "U9":
-				h.autoFlyTo(h.flyMap.GetCheckpoint(9), home, homeYaw)
+				h.flyToCheckpoint(9)
 			default:
 				info = string(msg.Content)
 			}
@@ -162,6 +184,62 @@ func (h *Controller) Run(ctx context.Context) {
 			})
 		}
 	}
+}
+
+func (h *Controller) flyToCheckpoint(id int) {
+	h.mu.Lock()
+	home, homeYaw := h.home, h.homeYaw
+	h.mu.Unlock()
+	h.autoFlyTo(h.flyMap.GetCheckpoint(id), home, homeYaw)
+}
+
+// handleGoto processes a map click — flies drone to the clicked coordinates.
+// Content format: "x,y,z" — coordinates from the map.
+// Snaps to the nearest checkpoint if within 50 units.
+func (h *Controller) handleGoto(content []byte) {
+	coords := strings.Split(string(content), ",")
+	if len(coords) < 2 {
+		logrus.Warnf("goto: invalid coordinates: %s", string(content))
+		return
+	}
+
+	x, err := strconv.ParseFloat(strings.TrimSpace(coords[0]), 64)
+	if err != nil {
+		logrus.Warnf("goto: invalid x: %s", coords[0])
+		return
+	}
+	y, err := strconv.ParseFloat(strings.TrimSpace(coords[1]), 64)
+	if err != nil {
+		logrus.Warnf("goto: invalid y: %s", coords[1])
+		return
+	}
+	var z float64
+	if len(coords) >= 3 {
+		z, _ = strconv.ParseFloat(strings.TrimSpace(coords[2]), 64)
+	}
+
+	target := vector.V3D{x, y, z}
+
+	// Snap to nearest checkpoint if close enough
+	const snapDistance = 50.0
+	if cpID, cpPos, found := h.flyMap.FindNearestCheckpoint(target); found {
+		dist := target.Distance(cpPos)
+		if dist <= snapDistance {
+			logrus.Infof("goto: snapped to checkpoint %d (dist=%.1f)", cpID, dist)
+			target = cpPos
+		}
+	}
+
+	h.mu.Lock()
+	home, homeYaw := h.home, h.homeYaw
+	h.mu.Unlock()
+
+	h.wsClient.SendMessage(wsclient.Message{
+		Type:    wsclient.MTLog,
+		Content: []byte(fmt.Sprintf("Goto: flying to (%.1f, %.1f, %.1f)", target.X(), target.Y(), target.Z())),
+	})
+
+	h.autoFlyTo(target, home, homeYaw)
 }
 
 func (h *Controller) autoFlyTo(p vector.V3D, home vector.V3D, homeYaw int16) {

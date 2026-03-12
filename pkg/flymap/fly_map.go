@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
-	"github.com/sirupsen/logrus"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/einherij/pilot/pkg/vector"
 )
@@ -227,6 +229,29 @@ func (fm *FlyMap) forEach(f func(checkpoint *Checkpoint) error) error {
 		}
 	}
 	return nil
+}
+
+func (fm *FlyMap) FindNearestCheckpoint(target vector.V3D) (id int, pos vector.V3D, found bool) {
+	fm.mux.RLock()
+	defer fm.mux.RUnlock()
+
+	minDist := math.MaxFloat64
+	for cpID, cp := range fm.checkpoints {
+		dist := cp.Position.Distance(target)
+		if dist < minDist {
+			minDist = dist
+			id = cpID
+			pos = cp.Position
+			found = true
+		}
+	}
+	return
+}
+
+func (fm *FlyMap) CheckpointCount() int {
+	fm.mux.RLock()
+	defer fm.mux.RUnlock()
+	return len(fm.checkpoints)
 }
 
 func (fm *FlyMap) GetOBJ() []byte {
